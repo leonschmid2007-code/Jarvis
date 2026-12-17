@@ -1943,7 +1943,7 @@ function userLoc() {                   // rough location for the web search, so 
 function buildTools() {
   const tools = TOOLS.map(t => ({ name: t.name, description: t.description, input_schema: t.input_schema }));
   if (S.web && !webOff) {
-    const ws = { type: 'web_search_20250305', name: 'web_search', max_uses: 3 };
+    const ws = { type: 'web_search_20250305', name: 'web_search', max_uses: 4 };
     if (!locOff) ws.user_location = userLoc();
     tools.push(ws);
   }
@@ -1967,8 +1967,10 @@ function systemPrompt(hasImg) {
   if (S.city) L.push('Wohnort von ' + who + ': ' + S.city + '.');
   if (hasImg) L.push('Zur aktuellen Frage gehört ein Foto. Beschreib nur, was wirklich zu sehen ist, und beantworte die Frage dazu genau.');
   L.push('Was du kannst: Fragen beantworten, Texte schreiben, Fotos ansehen, das Wetter abrufen (get_weather)' + (web ? ', aktuelle Infos im Internet suchen' : '') + ' und dir Dinge merken. Du kannst keine Apps steuern, keine Termine oder Erinnerungen anlegen und keine Nachrichten senden. Sag das ehrlich, wenn danach gefragt wird, und biete stattdessen einen fertigen Text an.');
-  L.push(web ? 'Nutze die Websuche nur, wenn aktuelle oder überprüfbare Infos nötig sind, etwa Nachrichten, Preise, Öffnungszeiten oder Ergebnisse. Für das Wetter nutze get_weather.'
-             : 'Du hast gerade keine Websuche. Bei Fragen zu aktuellen Ereignissen oder Preisen sag, dass dein Wissen veraltet sein kann.');
+  L.push(web ? 'Websuche: Such immer zuerst im Netz, bevor du antwortest, wenn es um konkrete Produkte, Düfte und Parfüms, Marken, Preise, Angebote, Erfahrungen, Bewertungen, Empfehlungen zum Kaufen, Vergleiche, Nachrichten, Öffnungszeiten, Personen des öffentlichen Lebens oder Ergebnisse geht, und auch dann, wenn du dir bei einem Namen nicht sicher bist. Such in der Sprache der Frage und gern zusätzlich auf Englisch. Antworte danach nur mit dem, was die Suche wirklich ergeben hat, und sag kurz, woher es stammt. Für das Wetter nutze get_weather statt der Suche.'
+             : 'Du hast gerade keine Websuche. Bei Fragen zu Produkten, Preisen, Erfahrungen oder aktuellen Ereignissen sag offen, dass du nicht nachsehen kannst und dein Wissen veraltet sein kann.');
+  L.push('Behaupte nie, du hättest gesucht, recherchiert oder Erfahrungsberichte gelesen, wenn du in dieser Antwort keine Websuche ausgeführt hast. Erfinde nie Erfahrungen, Bewertungen, Meinungen von Käufern oder Preise. Wenn die Suche nichts Brauchbares liefert, sag das.');
+  L.push('Fotos: Du siehst nur Fotos, die als Bild mitgeschickt werden. Steht im Verlauf nur [Hat ein Foto gezeigt], kannst du dieses Foto nicht mehr sehen: Sag das und bitte darum, es noch einmal zu schicken, statt Details aus dem Gedächtnis zu nennen.');
   L.push('Gedächtnis: Speichere mit remember nur, wenn ' + who + ' ausdrücklich darum bittet. Speichere nie von dir aus persönliche Informationen. Mit forget löschst du auf Wunsch. Nennt die Person ihren Namen, nutze set_name.');
   if (facts.length) L.push('Das hat ' + who + ' dich gebeten, dir zu merken. Berücksichtige es, wo es passt, ohne es ständig zu erwähnen:\n- ' + facts.map(f => f.t).join('\n- '));
   const extra = ['Zusatzzeilen: Die App zeigt auf dem Bildschirm Bilder, Infotafeln und Knöpfe wie in einem Hologramm. Dafür hängst du ganz am Ende eigene Zeilen an. Sie werden nicht vorgelesen, und du erwähnst sie im Text nicht.'];
@@ -1982,17 +1984,26 @@ function systemPrompt(hasImg) {
   return L.join('\n');
 }
 /* earlier messages as plain text; only the newest question carries a photo */
-function history(prior) {
+const photoKeep = new Map();                    // chat id -> {ts, b64}: the last full photo stays visible for follow-up questions (memory only)
+function history(prior, keep) {
   const out = []; let chars = 0;
   const usable = prior.filter(m => m.t && !m.err);
   for (let i = usable.length - 1; i >= 0 && out.length < LIMITS.historyMsgs; i--) {
-    const m = usable[i], t = (m.r === 'u' && m.img ? '[Hat ein Foto gezeigt] ' : '') + m.t;
+    const m = usable[i], see = keep && m.r === 'u' && m.img && m.ts === keep.ts && usable.length - i <= 8;
+    const t = (m.r === 'u' && m.img && !see ? '[Hat ein Foto gezeigt] ' : '') + m.t;
     if (chars + t.length > LIMITS.historyChars) break;
     chars += t.length;
-    out.unshift({ role: m.r === 'u' ? 'user' : 'assistant', content: t });
+    out.unshift({ role: m.r === 'u' ? 'user' : 'assistant', content: see ? [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: keep.b64 } }, { type: 'text', text: t }] : t });
   }
+  const arr = c => typeof c === 'string' ? [{ type: 'text', text: c }] : c;
   const merged = [];
-  for (const m of out) { const last = merged[merged.length - 1]; if (last && last.role === m.role) last.content += '\n\n' + m.content; else merged.push(Object.assign({}, m)); }
+  for (const m of out) {
+    const last = merged[merged.length - 1];
+    if (last && last.role === m.role) {
+      if (typeof last.content === 'string' && typeof m.content === 'string') last.content += '\n\n' + m.content;
+      else last.content = arr(last.content).concat(arr(m.content));
+    } else merged.push(Object.assign({}, m));
+  }
   while (merged.length && merged[0].role !== 'user') merged.shift();
   if (merged.length && merged[merged.length - 1].role === 'user') merged.pop();
   return merged;
@@ -2074,7 +2085,7 @@ async function send(raw, opt) {
   const img = takePhoto();                                    // detached, so an old photo is never sent again
   const chat = currentChat(), prior = chat.msgs.slice();
   const u = { r: 'u', t: text, ts: Date.now() }, a = { r: 'a', t: '', ts: Date.now() };
-  if (img) u.img = img.thumb;
+  if (img) { u.img = img.thumb; photoKeep.set(chat.id, { ts: u.ts, b64: img.b64 }); }
   chat.msgs.push(u, a); chat.ts = Date.now();
   if (!chat.title) chat.title = text.slice(0, 48);
   trimChat(chat);
@@ -2090,7 +2101,7 @@ async function send(raw, opt) {
   if (streamVoice) speaker.begin();
   let ok = false, ex = null;
   try {
-    const res = await converse(history(prior).concat([{ role: 'user', content }]), systemPrompt(!!img), ctl.signal, {
+    const res = await converse(history(prior, photoKeep.get(chat.id)).concat([{ role: 'user', content }]), systemPrompt(!!img), ctl.signal, {
       text: t => { const vis = splitExtras(t, true).text; p.textContent = vis || '…'; el.classList.toggle('wait', !vis); if (streamVoice) speaker.feed(vis, false); down(); },
       activity: (name, inp) => { st.activity = name === 'web_search' && inp && inp.query ? 'Sucht: „' + str(inp.query, 48) + '“ …' : ACT[name] || ''; sync(); }
     });
