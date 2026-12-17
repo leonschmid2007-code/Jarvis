@@ -288,12 +288,33 @@ input[type=range]{width:100%;height:44px;accent-color:var(--gold)}
     <input class="fld" id="s-city" maxlength="60" placeholder="z. B. Wien">
 
     <h3>Stimme</h3>
-    <label for="s-voice">Stimme</label>
-    <div class="vrow">
-      <select class="fld" id="s-voice"></select>
-      <button class="ghost" id="try" type="button">Anhören</button>
+    <label for="s-tts">Woher die Stimme kommt</label>
+    <select class="fld" id="s-tts">
+      <option value="eleven">ElevenLabs (natürlich)</option>
+      <option value="ios">iPhone-Stimme (kostenlos)</option>
+    </select>
+    <div id="c-eleven">
+      <label for="s-elkey">API-Schlüssel von ElevenLabs</label>
+      <input class="fld" id="s-elkey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="sk_…">
+      <label for="s-elvoice">Stimme</label>
+      <div class="vrow">
+        <select class="fld" id="s-elvoice"></select>
+        <button class="ghost" id="elload" type="button">Laden</button>
+      </div>
+      <label for="s-elmodel">Qualität</label>
+      <select class="fld" id="s-elmodel">
+        <option value="eleven_flash_v2_5">Schnell und sparsam</option>
+        <option value="eleven_multilingual_v2">Beste Qualität (braucht doppelt so viel Guthaben)</option>
+      </select>
+      <p class="note" id="elnote">Mehr Stimmen: Auf elevenlabs.io in der Voice Library eine Stimme zu „My Voices“ hinzufügen, dann hier auf „Laden“ tippen.</p>
     </div>
-    <p class="note" id="vnote">Schönere Stimmen: iPhone-Einstellungen → Bedienungshilfen → Gesprochene Inhalte → Stimmen → Deutsch, dort „Anna (Erweitert)“ laden. Danach Jarvis neu öffnen.</p>
+    <div id="c-ios">
+      <label for="s-voice">Stimme</label>
+      <select class="fld" id="s-voice"></select>
+      <p class="note" id="vnote">Schönere Stimmen: iPhone-Einstellungen → Bedienungshilfen → Gesprochene Inhalte → Stimmen → Deutsch, dort „Anna (Erweitert)“ laden. Danach Jarvis neu öffnen.</p>
+    </div>
+    <div class="row"><button class="ghost" id="try" type="button">Anhören</button></div>
+    <p class="note" id="ttsres" aria-live="polite"></p>
     <label for="s-rate">Sprechtempo <span id="ratev"></span></label>
     <input id="s-rate" type="range" min="0.7" max="1.3" step="0.05" value="0.95">
     <label class="sw" for="s-stream">Schon vorlesen, während Jarvis schreibt <input type="checkbox" id="s-stream"></label>
@@ -417,10 +438,11 @@ const store = {
 };
 
 /* ---------- state ---------- */
+const EL_MODELS = ['eleven_flash_v2_5', 'eleven_multilingual_v2'];
 const DEFAULTS = { conn: 'proxy', proxyUrl: '', model: DEFAULT_MODEL, length: 'normal', web: true, name: '', city: '',
-  voice: '', rate: .95, voiceOn: true, streamSpeak: true, autoSendVoice: true, sounds: true, focus: false };
+  voice: '', tts: 'eleven', elVoice: '', elModel: 'eleven_flash_v2_5', rate: .95, voiceOn: true, streamSpeak: true, autoSendVoice: true, sounds: true, focus: false };
 const S = Object.assign({}, DEFAULTS);          // settings (no secrets)
-const SEC = { key: '', pass: '' };              // secrets, stored separately and never exported
+const SEC = { key: '', pass: '', elKey: '' };              // secrets, stored separately and never exported
 let facts = [];                                 // [{id, t, ts}]
 let chats = [];                                 // [{id, title, ts, msgs:[...]}]
 let curId = '';
@@ -437,6 +459,8 @@ function cleanSettings(d) {
   o.model = MODELS[d.model] ? d.model : DEFAULT_MODEL;
   o.length = LENGTHS[d.length] ? d.length : 'normal';
   o.name = str(d.name, 40); o.city = str(d.city, 60); o.voice = str(d.voice, 300);
+  o.tts = d.tts === 'ios' ? 'ios' : 'eleven'; o.elVoice = str(d.elVoice, 80);
+  o.elModel = EL_MODELS.includes(d.elModel) ? d.elModel : 'eleven_flash_v2_5';
   const r = Number(d.rate); o.rate = r >= .7 && r <= 1.3 ? r : .95;
   for (const k of ['web', 'voiceOn', 'streamSpeak', 'autoSendVoice', 'sounds']) o[k] = d[k] !== false;
   o.focus = d.focus === true;
@@ -854,6 +878,7 @@ function grow() { ta.style.height = 'auto'; if (ta.value) ta.style.height = Math
 let unlocked = false, sysVoices = [], voiceTries = 0;
 function unlock() {            // iOS needs a first sound inside a tap before it allows audio later
   audio();
+  unlockTts();
   if (unlocked || !SS) return;
   unlocked = true;
   try { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; SS.speak(u); } catch (e) {}
@@ -914,11 +939,90 @@ function lastBoundary(s) {
   while ((m = re.exec(s))) end = m[0] === '\n' ? m.index : m.index + 1;
   return end;
 }
+/* ---------- voice out: ElevenLabs ----------
+   Natural voices from ElevenLabs. Each sentence chunk is fetched as MP3,
+   up to three ahead, and played through Web Audio. On any error Jarvis
+   falls back to the iPhone voice for the rest of the session. */
+const EL_API = 'https://api.elevenlabs.io';
+let tac = null, elVoices = [], elFail = '';
+function ttsCtx() {
+  try {
+    if (!tac) { const A = window.AudioContext || window.webkitAudioContext; if (!A) return null; tac = new A(); }
+    if (tac.state !== 'running') tac.resume();
+  } catch (e) { tac = null; }
+  return tac;
+}
+function unlockTts() {          // a silent sound inside a tap unlocks Web Audio on iOS
+  const c = ttsCtx(); if (!c) return;
+  try { const b = c.createBuffer(1, 1, 22050), s = c.createBufferSource(); s.buffer = b; s.connect(c.destination); s.start(0); } catch (e) {}
+}
+function cleanElVoices(a) {
+  if (!Array.isArray(a)) return [];
+  return a.map(v => v && { id: str(v.id, 80), name: str(v.name, 80), info: str(v.info, 80) }).filter(v => v && v.id && v.name).slice(0, 300);
+}
+const useEleven = () => S.tts === 'eleven' && SEC.elKey.length > 10 && !!S.elVoice && !elFail;
+async function elError(r) {
+  let d = {}; try { d = (await r.json()).detail || {}; } catch (e) {}
+  const code = String(d.status || d.code || ''), msg = String(d.message || (typeof d === 'string' ? d : '')).slice(0, 160);
+  let t;
+  if (r.status === 401 && /quota/i.test(code + msg)) t = 'Dein ElevenLabs-Guthaben ist für diesen Monat aufgebraucht.';
+  else if (r.status === 401) t = 'Der ElevenLabs-Schlüssel stimmt nicht oder hat keine Berechtigung für Sprachausgabe.';
+  else if (/quota|credit/i.test(code + msg) || r.status === 402) t = 'Dein ElevenLabs-Guthaben ist aufgebraucht.';
+  else if (/paid|subscription|tier|library/i.test(code + msg)) t = 'Diese Stimme geht nur mit einem bezahlten ElevenLabs-Tarif. Wähl eine andere.';
+  else if (r.status === 404 || /voice_not_found/i.test(code)) t = 'Diese Stimme gibt es nicht mehr. Tipp bei der Stimme auf „Laden“.';
+  else if (r.status === 429) t = 'ElevenLabs ist gerade überlastet.';
+  else t = 'ElevenLabs-Fehler ' + r.status + (msg ? ': ' + msg : '.');
+  const e = new Error(t); e.el = true; return e;
+}
+async function elSpeech(text, signal) {
+  const body = { text, model_id: S.elModel, voice_settings: { stability: .5, similarity_boost: .75, speed: clamp(S.rate, .7, 1.2) } };
+  if (S.elModel === 'eleven_flash_v2_5') body.language_code = 'de';
+  const r = await fetch(EL_API + '/v1/text-to-speech/' + encodeURIComponent(S.elVoice) + '?output_format=mp3_44100_128', {
+    method: 'POST', signal, cache: 'no-store', referrerPolicy: 'no-referrer',
+    headers: { 'xi-api-key': SEC.elKey, 'Content-Type': 'application/json', 'Accept': 'audio/mpeg' }, body: JSON.stringify(body) });
+  if (!r.ok) throw await elError(r);
+  return r.arrayBuffer();
+}
+function decodeMp3(buf) {
+  const c = ttsCtx(); if (!c) return Promise.reject(new Error('Web Audio fehlt.'));
+  return new Promise((res, rej) => { try { const p = c.decodeAudioData(buf, res, rej); if (p && p.then) p.then(res, rej); } catch (e) { rej(e); } });
+}
+async function loadElVoices(quiet) {
+  const out = $('ttsres');
+  if (SEC.elKey.length < 10) { if (!quiet) out.textContent = 'Bitte zuerst den ElevenLabs-Schlüssel eintragen.'; return; }
+  out.textContent = 'Lade Stimmen …';
+  const c = new AbortController(), t = setTimeout(() => c.abort(), 15000);
+  try {
+    const r = await fetch(EL_API + '/v1/voices', { headers: { 'xi-api-key': SEC.elKey }, signal: c.signal, cache: 'no-store', referrerPolicy: 'no-referrer' });
+    if (!r.ok) throw await elError(r);
+    const j = await r.json();
+    elVoices = cleanElVoices((j.voices || []).map(v => {
+      const l = v.labels || {}, g = { female: 'weiblich', male: 'männlich', neutral: 'neutral' }[l.gender] || '';
+      return { id: v.voice_id, name: v.name, info: [g, l.accent, l.description || l.descriptive].filter(Boolean).join(', ') };
+    }).sort((a, b) => a.name.localeCompare(b.name)));
+    store.set('elvoices', elVoices);
+    if (!elVoices.some(v => v.id === S.elVoice)) S.elVoice = elVoices.length ? elVoices[0].id : '';
+    elFail = ''; saveSettings(); fillElVoices();
+    out.textContent = elVoices.length ? elVoices.length + ' Stimmen geladen. Wähl eine aus und tipp auf „Anhören“.' : 'In deinem Konto sind keine Stimmen.';
+  } catch (e) { out.textContent = e.name === 'AbortError' ? 'Keine Antwort von ElevenLabs. Prüf dein Internet.' : e.el ? e.message : 'ElevenLabs ist nicht erreichbar. Prüf dein Internet.'; }
+  finally { clearTimeout(t); }
+}
+function fillElVoices() {
+  const sel = $('s-elvoice');
+  sel.replaceChildren(...(elVoices.length ? elVoices.map(v => { const o = mk('option', '', v.name.split(' - ')[0] + (v.info ? ' (' + v.info + ')' : '')); o.value = v.id; return o; })
+    : [mk('option', '', SEC.elKey ? 'Tipp auf „Laden“' : 'Erst Schlüssel eintragen')]));
+  if (elVoices.length) sel.value = S.elVoice;
+  sel.disabled = !elVoices.length;
+}
+function ttsVis() { $('c-eleven').hidden = S.tts !== 'eleven'; $('c-ios').hidden = S.tts !== 'ios'; }
+
 const speaker = {
-  q: [], token: 0, playing: false, open: false, fed: 0, wd: 0,
+  q: [], token: 0, playing: false, open: false, fed: 0, wd: 0, src: null, ab: null,
   stop() {
     this.token++; this.q = []; this.open = false; this.fed = 0; this.playing = false;
     clearTimeout(this.wd);
+    if (this.ab) { try { this.ab.abort(); } catch (e) {} this.ab = null; }
+    if (this.src) { try { this.src.onended = null; this.src.stop(); } catch (e) {} this.src = null; }
     if (SS) { try { SS.cancel(); } catch (e) {} }
     if (st.speaking) { st.speaking = false; sync(); }
   },
@@ -931,11 +1035,14 @@ const speaker = {
     this.pump();
   },
   say(text) { this.stop(); this.add(text); this.pump(); },
-  add(t) { for (const c of chunks(speechText(t))) this.q.push(c); },
+  add(t) { for (const c of chunks(speechText(t))) this.q.push({ t: c, p: null }); },
+  idle() { if (!this.open && st.speaking) { st.speaking = false; sync(); } },
   pump() {
-    if (!SS || this.playing) return;
-    if (!this.q.length) { if (!this.open && st.speaking) { st.speaking = false; sync(); } return; }
-    const text = this.q.shift(), tk = this.token, u = new SpeechSynthesisUtterance(text);
+    if (this.playing) { if (useEleven()) this.prefetch(); return; }
+    if (!this.q.length) { this.idle(); return; }
+    if (useEleven()) { this.pumpEl(); return; }
+    if (!SS) { this.q = []; this.idle(); return; }
+    const text = this.q.shift().t, tk = this.token, u = new SpeechSynthesisUtterance(text);
     const v = sysVoices.find(x => x.voiceURI === curVoice());
     if (v) { u.voice = v; u.lang = v.lang; } else u.lang = 'de-DE';
     u.rate = S.rate;
@@ -949,6 +1056,38 @@ const speaker = {
     clearTimeout(this.wd);
     this.wd = setTimeout(check, Math.max(2500, text.length * 85 / S.rate) + 1500);
     try { SS.speak(u); } catch (e) { next(); }
+  },
+  prefetch() {                                         // fetch up to three chunks ahead
+    if (!this.ab) this.ab = new AbortController();
+    const sig = this.ab.signal;
+    for (const it of this.q.slice(0, 3)) if (!it.p) { it.p = elSpeech(it.t, sig).then(decodeMp3); it.p.catch(() => {}); }
+  },
+  async pumpEl() {
+    const tk = this.token;
+    this.playing = true;
+    if (!st.speaking) { st.speaking = true; sync(); }
+    this.prefetch();
+    const it = this.q.shift();
+    let buf;
+    try { buf = await it.p; }
+    catch (e) {
+      if (tk !== this.token || e.name === 'AbortError') return;
+      elFail = e.el ? e.message : 'Die ElevenLabs-Stimme ging gerade nicht.';
+      toast(elFail + ' Ich spreche vorerst mit der iPhone-Stimme.', true, 7000);
+      for (const x of this.q) x.p = null;
+      this.q.unshift({ t: it.t, p: null }); this.playing = false; this.pump(); return;
+    }
+    if (tk !== this.token) return;
+    const c = ttsCtx();
+    let done = false;
+    const next = () => { if (done || tk !== this.token) return; done = true; clearTimeout(this.wd); this.src = null; this.playing = false; this.pump(); };
+    try {
+      const s = c.createBufferSource(); s.buffer = buf; s.connect(c.destination);
+      s.onended = next; this.src = s;
+      clearTimeout(this.wd); this.wd = setTimeout(next, buf.duration * 1000 + 2500);   // watchdog
+      s.start(0);
+    } catch (e) { next(); return; }
+    this.prefetch();
   }
 };
 
@@ -1556,6 +1695,8 @@ function openSettings(focusId) {
   $('s-model').value = S.model; segSync(); $('s-web').checked = S.web;
   $('s-name').value = S.name; $('s-city').value = S.city;
   loadVoices(); $('s-rate').value = String(S.rate); rateLabel();
+  $('s-tts').value = S.tts; $('s-elkey').value = SEC.elKey; $('s-elmodel').value = S.elModel; fillElVoices(); ttsVis();
+  $('ttsres').textContent = elFail && S.tts === 'eleven' ? elFail + ' Gerade spricht die iPhone-Stimme.' : '';
   $('s-stream').checked = S.streamSpeak; $('s-auto').checked = S.autoSendVoice; $('s-snd').checked = S.sounds;
   $('keep').textContent = store.ok ? 'Alles bleibt nur auf diesem iPhone. Ein Export enthält nie Schlüssel oder Passwörter.' : 'Speichern klappt gerade nicht. Lösche alte Chats.';
   $('testres').textContent = '';
@@ -1582,7 +1723,18 @@ $('s-rate').addEventListener('input', e => { S.rate = clamp(Number(e.target.valu
 $('s-stream').addEventListener('change', e => { S.streamSpeak = e.target.checked; saveSettings(); });
 $('s-auto').addEventListener('change', e => { S.autoSendVoice = e.target.checked; saveSettings(); });
 $('s-snd').addEventListener('change', e => { S.sounds = e.target.checked; if (S.sounds) sfx.tap(); saveSettings(); });
-$('try').addEventListener('click', () => { unlock(); speaker.say('Guten Tag' + (S.name ? ', ' + S.name : '') + '. So klinge ich mit dieser Stimme. Womit kann ich dir dienen?'); });
+const elChanged = () => { elFail = ''; speaker.stop(); };
+$('s-tts').addEventListener('change', e => { S.tts = e.target.value === 'ios' ? 'ios' : 'eleven'; elChanged(); ttsVis(); saveSettings(); $('ttsres').textContent = ''; });
+$('s-elkey').addEventListener('input', e => { SEC.elKey = e.target.value.trim(); elChanged(); saveSecrets(); fillElVoices(); });
+$('s-elkey').addEventListener('change', () => { if (SEC.elKey.length > 10 && !elVoices.length) loadElVoices(true); });
+$('elload').addEventListener('click', () => { unlock(); loadElVoices(); });
+$('s-elvoice').addEventListener('change', e => { S.elVoice = str(e.target.value, 80); elChanged(); saveSettings(); $('ttsres').textContent = ''; });
+$('s-elmodel').addEventListener('change', e => { S.elModel = EL_MODELS.includes(e.target.value) ? e.target.value : 'eleven_flash_v2_5'; elChanged(); saveSettings(); });
+$('try').addEventListener('click', () => {
+  unlock();
+  if (S.tts === 'eleven' && !useEleven()) { $('ttsres').textContent = SEC.elKey.length < 10 ? 'Trag zuerst deinen ElevenLabs-Schlüssel ein. Bis dahin hörst du die iPhone-Stimme.' : !S.elVoice ? 'Tipp bei der Stimme auf „Laden“ und wähl eine aus.' : elFail; }
+  else $('ttsres').textContent = '';
+  speaker.say('Guten Tag' + (S.name ? ', ' + S.name : '') + '. So klinge ich mit dieser Stimme. Womit kann ich dir dienen?'); });
 $('openmem').addEventListener('click', () => { memFromSettings = true; renderMem(); openSheet('memsheet'); });
 $('memdone').addEventListener('click', () => { if (memFromSettings) { memFromSettings = false; openSettings(); } else closeSheets(); });
 $('test').addEventListener('click', async () => {
@@ -1722,7 +1874,8 @@ function migrateV1() {            // take over name, memory, key and chat from J
 (function boot() {
   migrateV1();
   Object.assign(S, cleanSettings(store.get('settings') || S));
-  const sec = store.get('secrets') || {}; SEC.key = str(sec.key, 400); SEC.pass = typeof sec.pass === 'string' ? sec.pass.slice(0, 400) : '';
+  const sec = store.get('secrets') || {}; SEC.key = str(sec.key, 400); SEC.pass = typeof sec.pass === 'string' ? sec.pass.slice(0, 400) : ''; SEC.elKey = str(sec.elKey, 200);
+  elVoices = cleanElVoices(store.get('elvoices'));
   facts = cleanFacts(store.get('facts'));
   const cs = store.get('chats') || {};
   chats = cleanChats(cs.list); curId = str(cs.cur, 30);
